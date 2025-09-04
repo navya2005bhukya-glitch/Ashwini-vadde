@@ -1,0 +1,268 @@
+# app.py
+import os, io, faiss, fitz, streamlit as st, numpy as np
+from dataclasses import dataclass
+from typing import List, Tuple
+from dotenv import load_dotenv
+
+# Embeddings
+from sentence_transformers import SentenceTransformer
+
+# Tokenizer for token-aware chunking
+from transformers import AutoTokenizer
+
+# HuggingFace LLM (optional)
+from transformers import AutoTokenizer as HFTokenizer, AutoModelForCausalLM, pipeline
+import warnings
+warnings.filterwarnings("ignore")
+
+# IBM Watson optional
+try:
+    from ibm_watson import AssistantV2
+    from ibm_cloud_sdk_core.authenticators import IAMAuthenticator
+    IBM_AVAILABLE = True
+except Exception:
+    IBM_AVAILABLE = False
+
+load_dotenv()
+
+SENTENCE_EMBED_MODEL = os.getenv("SENTENCE_EMBED_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
+TOKENIZER_MODEL = os.getenv("TOKENIZER_MODEL", "gpt2")
+HF_MISTRAL_MODEL = os.getenv("HF_MISTRAL_MODEL", "mistralai/mistral-7b-instruct")
+WATSON_APIKEY = os.getenv("WATSON_APIKEY")
+WATSON_URL = os.getenv("WATSON_URL")
+WATSON_ASSISTANT_ID = os.getenv("WATSON_ASSISTANT_ID")
+
+@dataclass
+class DocChunk:
+    text: str
+    doc_name: str
+    page: int
+    idx: int
+
+@dataclass
+class VectorStore:
+    index: faiss.IndexFlatIP
+    embeddings: np.ndarray
+    chunks: List[DocChunk]
+
+# ---------- PDF extraction ----------
+def extract_pages_from_pdf(file_bytes: bytes) -> List[Tuple[int, str]]:
+    doc = fitz.open(stream=file_bytes, filetype="pdf")
+    pages = []
+    for i in range(doc.page_count):
+        page = doc.load_page(i)
+        text = page.get_text("text") or ""
+        pages.append((i+1, text))
+    doc.close()
+    return pages
+
+# ---------- Token-aware chunking ----------
+tokenizer = AutoTokenizer.from_pretrained(TOKENIZER_MODEL)
+
+def chunk_text_tokenwise(text: str, max_tokens: int = 500, overlap: int = 100) -> List[str]:
+    if not text.strip():
+        return []
+    toks = tokenizer.encode(text)
+    chunks = []
+    start = 0
+    L = len(toks)
+    while start < L:
+        end = min(start + max_tokens, L)
+        chunk = tokenizer.decode(toks[start:end])
+        chunks.append(chunk)
+        if end == L:
+            break
+        start = max(0, end - overlap)
+    return chunks
+
+# ---------- Embeddings & FAISS ----------
+@st.cache_resource(show_spinner=False)
+def get_embedder(model_name=SENTENCE_EMBED_MODEL):
+    return SentenceTransformer(model_name)
+
+def embed_texts(embedder, texts: List[str]) -> np.ndarray:
+    if not texts:
+        return np.zeros((0, 1), dtype="float32")
+    E = embedder.encode(texts, convert_to_numpy=True, show_progress_bar=False)
+    E = E.astype("float32")
+    return E
+
+def build_faiss_index(embs: np.ndarray) -> faiss.IndexFlatIP:
+    d = embs.shape[1]
+    idx = faiss.IndexFlatIP(d)
+    faiss.normalize_L2(embs)
+    idx.add(embs)
+    return idx
+
+def build_vectorstore_from_pages(pages, doc_name, embedder, max_tokens=500, overlap=100):
+    chunks = []
+    texts = []
+    for pno, text in pages:
+        page_chunks = chunk_text_tokenwise(text, max_tokens=max_tokens, overlap=overlap)
+        for ch in page_chunks:
+            chunks.append(DocChunk(text=ch, doc_name=doc_name, page=pno, idx=len(chunks)))
+            texts.append(ch)
+    if not texts:
+        idx = faiss.IndexFlatIP(1)
+        return VectorStore(index=idx, embeddings=np.zeros((0,1),dtype="float32"), chunks=[])
+    E = embed_texts(embedder, texts)
+    idx = build_faiss_index(E)
+    return VectorStore(index=idx, embeddings=E, chunks=chunks)
+
+def merge_vectorstores(base: VectorStore, add: VectorStore) -> VectorStore:
+    if base is None or len(base.chunks) == 0:
+        return add
+    if add is None or len(add.chunks) == 0:
+        return base
+    A = base.embeddings
+    B = add.embeddings
+    M = np.vstack([A, B])
+    faiss.normalize_L2(M)
+    idx = faiss.IndexFlatIP(M.shape[1])
+    idx.add(M)
+    # reindex added chunk indices and append
+    base_count = len(base.chunks)
+    for c in add.chunks:
+        c.idx = len(base.chunks)
+        base.chunks.append(c)
+    base.embeddings = M
+    base.index = idx
+    return base
+
+def retrieve(vs: VectorStore, query: str, embedder, k=5):
+    if vs is None or len(vs.chunks) == 0:
+        return []
+    q = embed_texts(embedder, [query])
+    faiss.normalize_L2(q)
+    D, I = vs.index.search(q, k)
+    idxs = I[0].tolist()
+    return [vs.chunks[i] for i in idxs if i >= 0 and i < len(vs.chunks)]
+
+# ---------- LLM helpers ----------
+def try_load_local_hf(model_name):
+    try:
+        tok = HFTokenizer.from_pretrained(model_name, use_fast=True)
+        model = AutoModelForCausalLM.from_pretrained(model_name, device_map="auto", torch_dtype="auto")
+        gen = pipeline("text-generation", model=model, tokenizer=tok, trust_remote_code=True)
+        return gen
+    except Exception as e:
+        st.warning(f"Local HF model load failed: {e}")
+        return None
+
+def hf_answer_with_context(gen_pipeline, query, contexts, max_new_tokens=256):
+    prompt = "You are StudyMate. Answer using only the provided context. If content is not present, say you don't know.\n\nContext:\n"
+    for c in contexts:
+        prompt += f"[{c.doc_name} page {c.page}]\n{c.text}\n---\n"
+    prompt += f"\nQuestion: {query}\nAnswer:"
+    out = gen_pipeline(prompt, max_new_tokens=max_new_tokens, do_sample=False)
+    # output contains full text; most pipelines return full generated string
+    generated = out[0]['generated_text']
+    # strip prompt prefix if present
+    if generated.startswith(prompt):
+        generated = generated[len(prompt):]
+    return generated.strip()
+
+def watson_answer_with_context(api_key, url, assistant_id, query, contexts):
+    if not IBM_AVAILABLE:
+        raise RuntimeError("IBM SDK not installed or available.")
+    auth = IAMAuthenticator(api_key)
+    assistant = AssistantV2(version="2023-06-01", authenticator=auth)
+    assistant.set_service_url(url)
+    session = assistant.create_session(assistant_id=assistant_id).get_result()
+    session_id = session["session_id"]
+    ctx_text = "\n".join([f"[{c.doc_name} page {c.page}]\n{c.text}" for c in contexts])
+    input_text = f"Context:\n{ctx_text}\n\nQuestion: {query}\nAnswer concisely and cite pages like [page X]."
+    resp = assistant.message(assistant_id=assistant_id, session_id=session_id, input={"message_type":"text","text":input_text}).get_result()
+    assistant.delete_session(assistant_id=assistant_id, session_id=session_id)
+    # parse response
+    try:
+        outputs = resp["output"]["generic"]
+        texts = [o["text"] for o in outputs if o.get("response_type") == "text"]
+        return "\n".join(texts)
+    except Exception:
+        return str(resp)
+
+# ---------- Streamlit UI ----------
+st.set_page_config(page_title="StudyMate", layout="wide")
+st.title("StudyMate — PDF Q&A")
+
+with st.sidebar:
+    st.header("Settings")
+    embed_model_name = st.text_input("Embedding model", value=SENTENCE_EMBED_MODEL)
+    hf_model_name = st.text_input("Local HF model", value=HF_MISTRAL_MODEL)
+    top_k = st.slider("Top-K", 1, 10, 5)
+    chunk_max_tokens = st.number_input("Chunk max tokens", min_value=128, max_value=2000, value=500)
+    chunk_overlap = st.number_input("Chunk overlap", min_value=0, max_value=600, value=100)
+    try_local_hf = st.checkbox("Try local HF Mistral (very heavy)", value=False)
+    use_watson = st.checkbox("Use IBM Watson Assistant", value=False)
+
+embedder = get_embedder(embed_model_name)
+
+if "vectorstore" not in st.session_state:
+    st.session_state.vectorstore = None
+    st.session_state.docs_meta = {}
+
+files = st.file_uploader("Upload PDFs", type=["pdf"], accept_multiple_files=True)
+if files and st.button("Index uploaded PDFs"):
+    with st.spinner("Indexing..."):
+        for f in files:
+            raw = f.read()
+            pages = extract_pages_from_pdf(raw)
+            vs = build_vectorstore_from_pages(pages, f.name, embedder, max_tokens=int(chunk_max_tokens), overlap=int(chunk_overlap))
+            st.session_state.vectorstore = merge_vectorstores(st.session_state.vectorstore, vs)
+            st.session_state.docs_meta[f.name] = len(vs.chunks)
+    st.success("Indexing done.")
+
+if st.session_state.vectorstore is None:
+    st.info("Upload & index PDFs to start.")
+else:
+    st.write("Indexed documents:", st.session_state.docs_meta)
+    query = st.text_input("Ask a question about the uploaded PDFs")
+    if st.button("Answer") and query.strip():
+        with st.spinner("Retrieving..."):
+            ctx = retrieve(st.session_state.vectorstore, query, embedder, k=top_k)
+        st.write("Top contexts:")
+        for c in ctx:
+            with st.expander(f"{c.doc_name} — page {c.page} — chunk {c.idx}"):
+                st.write(c.text[:1500])
+        answer = None
+        gen = None
+        if try_local_hf:
+            with st.spinner("Loading local HF model (may fail if no GPU or insufficient RAM)..."):
+                gen = try_load_local_hf(hf_model_name)
+        if gen:
+            with st.spinner("Generating with local HF..."):
+                try:
+                    answer = hf_answer_with_context(gen, query, ctx)
+                except Exception as e:
+                    st.error(f"Local HF generation failed: {e}")
+                    answer = None
+
+        if answer is None and use_watson and WATSON_APIKEY and WATSON_URL and WATSON_ASSISTANT_ID:
+            with st.spinner("Calling IBM Watson Assistant..."):
+                try:
+                    answer = watson_answer_with_context(WATSON_APIKEY, WATSON_URL, WATSON_ASSISTANT_ID, query, ctx)
+                except Exception as e:
+                    st.error(f"Watson call failed: {e}")
+                    answer = None
+
+        # Fallback: present extractive snippets if no LLM available
+        if answer is None:
+            lines = []
+            if not ctx:
+                answer = "No relevant content found in uploaded PDFs."
+            else:
+                for c in ctx:
+                    snippet = c.text.strip()
+                    if len(snippet) > 500:
+                        snippet = snippet[:500].rsplit(" ", 1)[0] + "…"
+                    lines.append(f"[{c.doc_name} page {c.page}] {snippet}")
+                answer = "I couldn't call an LLM backend. Here are the top excerpts:\n\n" + "\n\n".join(lines)
+
+        st.subheader("Answer")
+        st.write(answer)
+
+    if st.button("Clear index"):
+        st.session_state.vectorstore = None
+        st.session_state.docs_meta = {}
+        st.success("Cleared.")
